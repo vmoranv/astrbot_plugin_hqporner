@@ -1,18 +1,277 @@
 import os
 import re
-import asyncio
+import httpx
 import aiohttp
 from pathlib import Path
 from typing import Optional
-from PIL import Image, ImageFilter, ImageEnhance
+from PIL import Image, ImageFilter
+from bs4 import BeautifulSoup
 
 from astrbot.api.event import filter, AstrMessageEvent
 from astrbot.api.star import Context, Star, register
 from astrbot.api import logger
-from astrbot.api.message_components import Plain, Image as CompImage, Video
 
 from hqporner_api import Client
-from hqporner_api.modules.consts import root_url
+from hqporner_api.modules.consts import root_url, root_random
+from hqporner_api.modules.consts import (
+    PATTERN_TITLE, PATTERN_TITLE_ALTERNATE,
+    PATTERN_CDN_URL, PATTERN_ACTRESS,
+    PATTERN_PUBLISH_DATE, PATTERN_PUBLISH_DATE_ALTERNATE,
+    PATTERN_VIDEO_LENGTH, PATTERN_VIDEO_LENGTH_ALTERNATIVE,
+    PATTERN_TAGS, PATTERN_TAGS_ALTERNATIVE,
+    PATTERN_EXTRACT_CDN_URLS, PATTERN_RESOLUTION
+)
+
+
+class SafeVideo:
+    """安全的 Video 包装类，正确处理 Response 对象"""
+    
+    def __init__(self, url, core):
+        self.url = url
+        self.core = core
+        self.is_mobile_fix = False
+        if "m.hqporner" in self.url:
+            self.is_mobile_fix = True
+        
+        # 获取 HTML 内容，确保是字符串
+        self.html_content = self._fetch_html_content(url)
+    
+    def _fetch_html_content(self, url: str) -> str:
+        """获取 HTML 内容，确保返回字符串"""
+        content = self.core.fetch(url=url)
+        
+        # 如果是 Response 对象，尝试获取文本
+        if isinstance(content, httpx.Response):
+            logger.warning(f"收到 Response 对象，状态码: {content.status_code}")
+            try:
+                text = content.text
+                # 记录原始内容的前 500 个字符用于调试
+                logger.info(f"原始 HTML 内容 (前 500 字符): {text[:500]}")
+                # 检查是否是有效的 HTML 内容
+                if "<html" in text.lower() or "<!DOCTYPE" in text.lower():
+                    return text
+            except Exception as e:
+                logger.error(f"无法从 Response 获取文本: {e}")
+            
+            # 尝试使用移动版 URL
+            if "hqporner.com" in url and "m.hqporner" not in url:
+                mobile_url = url.replace("https://hqporner.com", "https://m.hqporner.com")
+                logger.warning(f"尝试使用移动版 URL: {mobile_url}")
+                content_mobile = self.core.fetch(url=mobile_url)
+                if isinstance(content_mobile, httpx.Response):
+                    try:
+                        text = content_mobile.text
+                        logger.info(f"移动版 HTML 内容 (前 500 字符): {text[:500]}")
+                        if "<html" in text.lower() or "<!DOCTYPE" in text.lower():
+                            self.is_mobile_fix = True
+                            return text
+                    except Exception as e:
+                        logger.error(f"无法从移动版 Response 获取文本: {e}")
+                else:
+                    self.is_mobile_fix = True
+                    logger.info(f"移动版 HTML 内容 (前 500 字符): {content_mobile[:500]}")
+                    return content_mobile
+        
+        # 如果已经是字符串，直接返回
+        if isinstance(content, str):
+            logger.info(f"直接获取到的 HTML 内容 (前 500 字符): {content[:500]}")
+            return content
+        
+        # 如果所有尝试都失败，返回空字符串
+        logger.error(f"无法获取有效的 HTML 内容: {url}")
+        return ""
+    
+    @property
+    def title(self) -> str:
+        """获取视频标题"""
+        try:
+            if not self.html_content:
+                return "未知标题"
+            
+            # 使用正确的正则表达式
+            if not self.is_mobile_fix:
+                match = PATTERN_TITLE.search(self.html_content)
+                if match:
+                    return match.group(1).strip()
+            else:
+                match = PATTERN_TITLE_ALTERNATE.search(self.html_content)
+                if match:
+                    return match.group(1).strip()
+            
+            return "未知标题"
+        except Exception as e:
+            logger.error(f"获取标题失败: {e}")
+            return "未知标题"
+    
+    @property
+    def length(self) -> str:
+        """获取视频时长"""
+        try:
+            if not self.html_content:
+                return "未知时长"
+            
+            # 使用正确的正则表达式
+            if not self.is_mobile_fix:
+                match = PATTERN_VIDEO_LENGTH.search(self.html_content)
+                if match:
+                    return match.group(1).strip()
+            else:
+                matches = PATTERN_VIDEO_LENGTH_ALTERNATIVE.findall(self.html_content)
+                if len(matches) > 1:
+                    return matches[1]
+            
+            return "未知时长"
+        except Exception as e:
+            logger.error(f"获取时长失败: {e}")
+            return "未知时长"
+    
+    @property
+    def publish_date(self) -> str:
+        """获取发布时间"""
+        try:
+            if not self.html_content:
+                return "未知时间"
+            
+            # 使用正确的正则表达式
+            if not self.is_mobile_fix:
+                match = PATTERN_PUBLISH_DATE.search(self.html_content)
+                if match:
+                    return match.group(1).strip()
+            else:
+                match = PATTERN_PUBLISH_DATE_ALTERNATE.search(self.html_content)
+                if match:
+                    return match.group(1).strip()
+            
+            return "未知时间"
+        except Exception as e:
+            logger.error(f"获取发布时间失败: {e}")
+            return "未知时间"
+    
+    @property
+    def pornstars(self) -> list:
+        """获取演员列表"""
+        try:
+            if not self.html_content:
+                return []
+            
+            # 使用正确的正则表达式
+            return PATTERN_ACTRESS.findall(self.html_content)
+        except Exception as e:
+            logger.error(f"获取演员列表失败: {e}")
+            return []
+    
+    @property
+    def tags(self) -> list:
+        """获取标签列表"""
+        try:
+            if not self.html_content:
+                return []
+            
+            # 使用正确的正则表达式
+            if not self.is_mobile_fix:
+                return PATTERN_TAGS.findall(self.html_content)
+            else:
+                return PATTERN_TAGS_ALTERNATIVE.findall(self.html_content)
+        except Exception as e:
+            logger.error(f"获取标签列表失败: {e}")
+            return []
+    
+    @property
+    def video_qualities(self) -> list:
+        """获取可用画质"""
+        try:
+            quals = self.direct_download_urls()
+            qualities = set()
+            for url in quals:
+                match = PATTERN_RESOLUTION.search(url)
+                if match:
+                    qualities.add(match.group(1))
+            return sorted(qualities, key=int)
+        except Exception as e:
+            logger.error(f"获取画质列表失败: {e}")
+            return []
+    
+    def direct_download_urls(self) -> list:
+        """获取下载链接"""
+        try:
+            cdn_url = self.cdn_url
+            if not cdn_url:
+                return []
+            
+            cdn_url_full = f"https://{cdn_url}"
+            html_content = self.core.fetch(cdn_url_full)
+            if isinstance(html_content, httpx.Response):
+                html_content = html_content.text
+            
+            return PATTERN_EXTRACT_CDN_URLS.findall(html_content)
+        except Exception as e:
+            logger.error(f"获取下载链接失败: {e}")
+            return []
+    
+    @property
+    def cdn_url(self) -> str:
+        """获取 CDN URL"""
+        try:
+            if not self.html_content:
+                return ""
+            
+            match = PATTERN_CDN_URL.search(self.html_content)
+            if match:
+                return match.group(1)
+            
+            return ""
+        except Exception as e:
+            logger.error(f"获取 CDN URL 失败: {e}")
+            return ""
+    
+    def get_thumbnails(self) -> list:
+        """获取缩略图列表"""
+        try:
+            id_from_url_pattern = re.compile("hqporner.com/hdporn/(.*?)-")
+            match = id_from_url_pattern.search(self.url)
+            if not match:
+                return []
+            video_id = match.group(1)
+            title = self.title
+            urls = []
+            scripts_under_divs = []
+            script = None
+            
+            query = title.replace(" ", "+")
+            html_content = self.core.fetch(url=f"{root_url}?q={query}")
+            if isinstance(html_content, httpx.Response):
+                html_content = html_content.text
+            
+            soup = BeautifulSoup(html_content, features="html.parser")
+            divs = soup.find_all('div', class_='row')
+            
+            for div in divs:
+                scripts = div.find_all('script')
+                scripts_under_divs.extend(scripts)
+            
+            pattern = re.compile(r'"(//[^"]+)"')
+            for script in scripts_under_divs:
+                if f"preload_{video_id}" in script.text:
+                    script = script.text
+                    break
+            
+            try:
+                urls_ = pattern.findall(script)
+            except (TypeError, AttributeError):
+                return []
+            
+            if not urls_:
+                return []
+            
+            main_thumbnail = urls_[0].replace("_1.jpg", "_main.jpg")
+            urls.append("https:" + main_thumbnail)
+            for url in urls_:
+                urls.append("https:" + url)
+            
+            return urls
+        except Exception as e:
+            logger.error(f"获取缩略图失败: {e}")
+            return []
 
 
 @register("astrbot_plugin_hqporner", "YourName", "HQPorner 视频搜索和信息查询插件", "1.0.0")
@@ -51,6 +310,8 @@ class HQPornerPlugin(Star):
                     "http://": self.proxy_url,
                     "https://": self.proxy_url
                 }
+            # 设置超时时间
+            self.client.core.session.timeout = 30
             logger.info("HQPorner 客户端初始化成功")
         except Exception as e:
             logger.error(f"HQPorner 客户端初始化失败: {e}")
@@ -170,13 +431,18 @@ class HQPornerPlugin(Star):
             # 构建视频URL
             video_url = f"{root_url}hdporn/{video_id}"
             
-            yield event.plain_result(f"正在获取视频信息...\u200E")
+            yield event.plain_result("正在获取视频信息...\u200E")
             
-            # 获取视频信息
-            video = self.client.get_video(video_url)
+            # 使用 SafeVideo 替代原始的 Video 类
+            video = SafeVideo(video_url, self.client.core)
+            
+            # 检查是否成功获取内容
+            if not video.html_content:
+                yield event.plain_result(f"未找到该视频，请检查视频ID是否正确\u200E")
+                return
             
             # 构建信息文本
-            info_text = f"📹 视频信息\u200E\n\n"
+            info_text = "📹 视频信息\u200E\n\n"
             info_text += f"标题: {video.title}\u200E\n"
             info_text += f"时长: {video.length}\u200E\n"
             info_text += f"发布时间: {video.publish_date}\u200E\n"
@@ -215,7 +481,18 @@ class HQPornerPlugin(Star):
             
         except Exception as e:
             logger.error(f"获取视频信息失败: {e}")
-            yield event.plain_result(f"获取视频信息失败: {str(e)}\u200E")
+            import traceback
+            error_detail = traceback.format_exc()
+            logger.error(f"详细错误信息:\n{error_detail}")
+            
+            # 提供更友好的错误信息
+            error_msg = str(e)
+            if "Response" in error_msg or "404" in error_msg:
+                yield event.plain_result(f"未找到该视频，请检查视频ID是否正确\u200E")
+            elif "group" in error_msg:
+                yield event.plain_result(f"视频页面格式异常，可能是视频已被删除或链接失效\u200E")
+            else:
+                yield event.plain_result(f"获取视频信息失败: {error_msg}\u200E")
 
     @filter.command("hqporner_actress")
     async def get_videos_by_actress(self, event: AstrMessageEvent):
@@ -315,10 +592,19 @@ class HQPornerPlugin(Star):
             yield event.plain_result("正在获取随机视频...\u200E")
             
             # 获取随机视频
-            video = self.client.get_random_video()
+            random_video = self.client.get_random_video()
+            video_url = random_video.url
+            
+            # 使用 SafeVideo 替代原始的 Video 类
+            video = SafeVideo(video_url, self.client.core)
+            
+            # 检查是否成功获取内容
+            if not video.html_content:
+                yield event.plain_result("获取随机视频失败，请稍后重试\u200E")
+                return
             
             # 构建信息文本
-            info_text = f"🎲 随机视频\u200E\n\n"
+            info_text = "🎲 随机视频\u200E\n\n"
             info_text += f"标题: {video.title}\u200E\n"
             info_text += f"时长: {video.length}\u200E\n"
             info_text += f"可用画质: {', '.join(map(str, video.video_qualities))}\u200E\n"
@@ -353,7 +639,18 @@ class HQPornerPlugin(Star):
             
         except Exception as e:
             logger.error(f"获取随机视频失败: {e}")
-            yield event.plain_result(f"获取随机视频失败: {str(e)}\u200E")
+            import traceback
+            error_detail = traceback.format_exc()
+            logger.error(f"详细错误信息:\n{error_detail}")
+            
+            # 提供更友好的错误信息
+            error_msg = str(e)
+            if "Response" in error_msg or "404" in error_msg:
+                yield event.plain_result("获取随机视频失败，请稍后重试\u200E")
+            elif "group" in error_msg:
+                yield event.plain_result("视频页面格式异常，请稍后重试\u200E")
+            else:
+                yield event.plain_result(f"获取随机视频失败: {error_msg}\u200E")
 
     @filter.command("hqporner_top")
     async def get_top_videos(self, event: AstrMessageEvent):
@@ -405,7 +702,7 @@ class HQPornerPlugin(Star):
         try:
             yield event.plain_result("正在获取分类列表...\u200E")
             
-            # 获取所有分类
+            # 获取所有分类（同步方法，不需要 await）
             categories = self.client.get_all_categories()
             
             if not categories:
